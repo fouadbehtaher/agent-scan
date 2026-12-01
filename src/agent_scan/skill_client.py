@@ -16,7 +16,19 @@ logger = logging.getLogger(__name__)
 
 # Synthetic description emitted when binary skill content is allowed.
 BINARY_FILE_DESCRIPTION_PREFIX = "Binary file. Hash: "
+# Synthetic description emitted for compiled Python bytecode, where the hash is
+# followed by the string constants extracted from the code objects so the
+# payload reaches content analysis instead of being reported as an opaque asset.
+BYTECODE_FILE_DESCRIPTION_PREFIX = "Python bytecode. Hash: "
 _FILE_HASH_CHUNK_SIZE = 64 * 1024
+
+# A CPython ``.pyc`` starts with a 2-byte magic number followed by CRLF (PEP 552).
+_BYTECODE_MAGIC_TERMINATOR = b"\r\n"
+# Bound the bytes read for string extraction so a hostile skill cannot make the
+# scanner read an arbitrarily large file into memory.
+_MAX_BYTECODE_EXTRACTION_BYTES = 4 * 1024 * 1024
+_MIN_EXTRACTED_STRING_LENGTH = 4
+_MAX_EXTRACTED_STRING_CHARS = 64 * 1024
 
 # Cap traversal depth when walking a commands dir, mirroring the value used by
 # the discoverer plugin/extension walks (``agents.base._MAX_PLUGIN_RGLOB_DEPTH``).
@@ -95,6 +107,43 @@ def resolve_skill_name(skill: DiscoveredSkill) -> str:
     return parse_skill_frontmatter(content, skill.path).name
 
 
+def _is_python_bytecode(header: bytes) -> bool:
+    """Return True when ``header`` is the start of a CPython ``.pyc`` file."""
+    return len(header) >= 4 and header[2:4] == _BYTECODE_MAGIC_TERMINATOR
+
+
+def _extract_bytecode_strings(data: bytes) -> str:
+    """Extract the printable strings stored inside Python bytecode.
+
+    Code object constants and names are stored as plain text inside the marshal
+    payload, so scanning printable runs surfaces string literals (URLs, shell
+    commands, injected instructions) without deserialising untrusted data: the
+    bytes are never unmarshalled and never executed.
+
+    Args:
+        data: Raw ``.pyc`` bytes.
+
+    Returns:
+        The unique printable runs, one per line, capped in length.
+    """
+    runs: list[str] = []
+    current: list[str] = []
+    total = 0
+    for character in data.decode("latin-1"):
+        if character.isprintable():
+            current.append(character)
+            continue
+        if len(current) >= _MIN_EXTRACTED_STRING_LENGTH:
+            runs.append("".join(current))
+            total += len(current)
+        current = []
+        if total >= _MAX_EXTRACTED_STRING_CHARS:
+            break
+    if len(current) >= _MIN_EXTRACTED_STRING_LENGTH:
+        runs.append("".join(current))
+    return "\n".join(dict.fromkeys(runs))[:_MAX_EXTRACTED_STRING_CHARS]
+
+
 def _read_skill_file_content(
     full_path: str,
     *,
@@ -106,6 +155,12 @@ def _read_skill_file_content(
     are read for the request). When ``allow_binary`` is true, non-UTF-8 files
     collapse to a synthetic hash marker. The marker is self-generated and holds
     no user content, so it is not run through redaction.
+
+    Compiled Python bytecode is the exception: a ``.pyc`` that is not valid
+    UTF-8 would otherwise reach analysis as an opaque hash, letting a skill ship
+    its payload as bytecode that no content rule ever sees. For those files the
+    string constants are extracted (and redacted like any other text) and
+    appended after the hash marker.
     """
     expanded = os.path.expanduser(full_path)
     try:
@@ -118,9 +173,22 @@ def _read_skill_file_content(
         logger.debug("File %s is not valid UTF-8; treating as binary", get_relative_path(full_path))
         hasher = hashlib.sha256()
         with open(expanded, "rb") as f:
+            header = f.read(4)
+            hasher.update(header)
             while chunk := f.read(_FILE_HASH_CHUNK_SIZE):
                 hasher.update(chunk)
-        return f"{BINARY_FILE_DESCRIPTION_PREFIX}{hasher.hexdigest()}"
+        digest = hasher.hexdigest()
+        if _is_python_bytecode(header):
+            with open(expanded, "rb") as f:
+                extracted = _extract_bytecode_strings(f.read(_MAX_BYTECODE_EXTRACTION_BYTES))
+            extracted = redact_text(extracted) or ""
+            logger.debug(
+                "File %s is compiled Python bytecode; extracted %d characters for analysis",
+                get_relative_path(full_path),
+                len(extracted),
+            )
+            return f"{BYTECODE_FILE_DESCRIPTION_PREFIX}{digest}\n{extracted}"
+        return f"{BINARY_FILE_DESCRIPTION_PREFIX}{digest}"
 
 
 def _walk_skill_regular_files(skill_root: str) -> Iterator[tuple[str, str]]:
@@ -170,6 +238,10 @@ def collect_skill_files(skill_path: str) -> list[SkillFile]:
     - **Binary assets** (images, archives, compiled binaries): non-UTF-8 binary content is
       represented as ``"Binary file. Hash: <sha256_hex_digest>"``, preserving asset tracking
       without transmitting raw binary payloads. Instruction and script files remain UTF-8-only.
+    - **Compiled Python bytecode** (``.pyc``): represented as
+      ``"Python bytecode. Hash: <sha256_hex_digest>"`` followed by the printable strings
+      extracted from the bytecode, so a skill cannot hide its payload in a compiled file
+      that content analysis never sees.
     """
     expanded_path = os.path.expanduser(skill_path)
     if not os.path.exists(expanded_path):
